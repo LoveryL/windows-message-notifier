@@ -12,6 +12,9 @@
         FontFamily="{DynamicResource AppFontFamily}"
         Background="{DynamicResource LiquidGlassBackground}">
 
+    <!-- 窗口自身的 Background 在部分合成模式下不一定会铺满客户区，
+         这里再加一层 Border 保证设置页有稳定的浅色底，不会直接透出桌面。 -->
+    <Border Background="{DynamicResource LiquidGlassBackground}">
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -30,11 +33,18 @@
         </Border>
 
         <!-- 全部可调项由 SettingsPanelBuilder 在代码中填充 -->
+        <!-- HorizontalContentAlignment 必须显式 Stretch：
+             ScrollViewer 默认按内容宽度左对齐，会把整个设置面板压成一条窄列，
+             滑块也就只能拿到很短的一段轨道。 -->
         <ScrollViewer Grid.Row="1"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Disabled"
+                      HorizontalContentAlignment="Stretch"
                       Padding="18,0">
-            <StackPanel x:Name="SettingsHost" Spacing="2" Margin="0,0,0,12" />
+            <StackPanel x:Name="SettingsHost"
+                        Spacing="2"
+                        Margin="0,0,0,12"
+                        HorizontalAlignment="Stretch" />
         </ScrollViewer>
 
         <Border Grid.Row="2" Padding="18,10">
@@ -56,4 +66,5 @@
             </Grid>
         </Border>
     </Grid>
+    </Border>
 </Window>

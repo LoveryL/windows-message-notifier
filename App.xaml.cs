@@ -69,6 +69,12 @@ namespace Notifier
             Logger.Info("托盘图标已初始化");
             // 后台预热消息缓存，把首次读盘 + JSON 反序列化的开销挪出 UI 线程
             ToastMessageStore.WarmUp();
+            // 先在空闲时把弹窗实例建出来：第一条通知到达时不用再解析 XAML。
+            // 用默认 Normal 优先级，避免 Background 在当前消息循环里被饿死。
+            Dispatcher.UIThread.Post(EnsureMainWindow);
+            // 托盘面板（汇总 + 控制中心）在启动约 1.2 秒后预热，
+            // 避开启动最忙的一段，又赶在用户第一次点托盘之前完成
+            _ = WarmUpWindowsAsync();
             // 预热系统设置管理器：它的构造会初始化 NAudio 音频端点（COM）并做一次 WMI 亮度能力探测，
             // 合计可达数百毫秒。放在启动后台做，避免首次打开设置面板时卡这一下。
             _ = Task.Run(() =>
@@ -383,48 +389,112 @@ namespace Notifier
             catch { }
         }
 
-        public void ShowPanelsFromApp()
+        /// <summary>
+        /// 创建（或重建）两个托盘面板并挂好事件。预热和正常打开共用，
+        /// 保证事件只订阅一次，不会因为预热/重开而重复挂。
+        /// </summary>
+        private void EnsurePanelWindows()
         {
-            // 面板实例复用：只创建一次，之后每次点托盘都是 Show 而不是 new。
-            // 旧实现每次都要重新解析两份 XAML、重建控件树、重新初始化 SMTC，
-            // 几百毫秒全花在"打开"这个动作上；现在只是唤醒已有实例。
-            if (_summaryWindow == null || _settingWindow == null ||
-                _summaryWindow.IsReallyClosed || _settingWindow.IsReallyClosed)
+            if (_settingWindow == null || _settingWindow.IsReallyClosed)
             {
-                _summaryFocus = true;
-                _settingFocus = true;
-
-                if (_settingWindow == null || _settingWindow.IsReallyClosed)
-                    _settingWindow = new SettingWindow();
-                if (_summaryWindow == null || _summaryWindow.IsReallyClosed)
-                    _summaryWindow = new MessageSummaryWindow();
-
-                _summaryWindow.ReportFocusState += f =>
-                {
-                    _summaryFocus = f;
-                    TryDismissPanel();
-                };
+                _settingWindow = new SettingWindow();
                 _settingWindow.ReportFocusState += f =>
                 {
                     _settingFocus = f;
                     TryDismissPanel();
                 };
-
-                _summaryWindow.WindowClosed += PanelCleanup;
                 _settingWindow.WindowClosed += PanelCleanup;
             }
+
+            if (_summaryWindow == null || _summaryWindow.IsReallyClosed)
+            {
+                _summaryWindow = new MessageSummaryWindow();
+                _summaryWindow.ReportFocusState += f =>
+                {
+                    _summaryFocus = f;
+                    TryDismissPanel();
+                };
+                _summaryWindow.WindowClosed += PanelCleanup;
+            }
+        }
+
+        /// <summary>
+        /// 启动空闲预热：把三个窗口的 XAML 解析、控件树构建、窗口表面创建
+        /// 从"第一次打开"挪到启动后的空闲时间。
+        ///
+        /// 三个窗口**必须错峰**预热：一次 Show 一个透明窗口在本机要花几百毫秒到一两秒
+        /// （建 DWM 合成表面 + D3D 交换链），三个连着做会把 UI 线程占住数秒 ——
+        /// 期间到达的通知要等这段时间才弹得出来，表现就是"通知来了半天没反应"。
+        /// 每次之间留 1.2 秒空闲，让消息循环有机会处理其它输入/通知。
+        /// </summary>
+        private async Task WarmUpWindowsAsync()
+        {
+            try { await Task.Delay(1200); } catch { }
+            if (IsExiting) return;
+
+            // 1) 弹窗优先：它决定"通知到达时多久能看到"
+            //    用 Normal 优先级：Background 在 Avalonia/WinForms 混合消息循环里
+            //    可能长期得不到调度（实测启动后几十秒都不执行），预热就永远不会发生。
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    EnsureMainWindow();
+                    _currentToastWindow?.WarmUp();
+                }
+                catch (Exception ex) { Logger.Warn($"弹窗预热失败（不影响使用）: {ex.Message}"); }
+            });
+
+            // 2) 汇总面板
+            try { await Task.Delay(1200); } catch { }
+            if (IsExiting) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    EnsurePanelWindows();
+                    _summaryWindow?.WarmUp();
+                }
+                catch (Exception ex) { Logger.Warn($"汇总面板预热失败（不影响使用）: {ex.Message}"); }
+            });
+
+            // 3) 控制中心（它的构造还会初始化 SMTC，最重，放最后）
+            try { await Task.Delay(1200); } catch { }
+            if (IsExiting) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    _settingWindow?.WarmUp();
+                    Logger.Info("窗口预热完成");
+                }
+                catch (Exception ex) { Logger.Warn($"控制中心预热失败（不影响使用）: {ex.Message}"); }
+            });
+        }
+
+        public void ShowPanelsFromApp()
+        {
+            // 面板实例复用：只创建一次，之后每次点托盘都是 Show 而不是 new。
+            // 启动时已经在空闲阶段预热过，这里通常只是唤醒已有实例。
+            EnsurePanelWindows();
+
+            // 刚显示时先把焦点标记置真，等 Activated 回调再接管；
+            // 否则首帧的焦点抖动会触发 TryDismissPanel 把面板立刻收起来。
+            _summaryFocus = true;
+            _settingFocus = true;
 
             CancelPendingDismiss();
             ToastMessageStore.SetSummaryWindowVisible(true);
 
-            if (!_summaryWindow.IsVisible)
-                _summaryWindow.Show();
-            if (!_settingWindow.IsVisible)
-                _settingWindow.Show();
-
-            // 重新挂上变更订阅、打开音量轮询；收起期间攒下的变更在这里补一次刷新
-            _summaryWindow.OnAppShown();
-            _settingWindow.OnAppShown();
+            // 注意：**不要**在这里先 Show()。
+            // OnAppShown 需要先把起始态摆好（Opacity=0 + 位移到起点）再 Show，
+            // 否则窗口会以"上一次的终态"先露一帧，然后跳回起点重播一次动画 ——
+            // 这就是"入场动画播了两遍"的观感来源。
+            //
+            // 两个面板错开 60ms 起步：同一帧里只让一个透明窗口做滑入重绘，
+            // 低配 GPU / 核显上差别很明显，视觉上仍是同一次"弹出"。
+            _summaryWindow!.OnAppShown();
+            _settingWindow!.OnAppShown(60);
 
             Dispatcher.UIThread.Post(() =>
             {
@@ -433,13 +503,20 @@ namespace Notifier
                 if (_settingWindow.WindowState == WindowState.Minimized)
                     _settingWindow.WindowState = WindowState.Normal;
 
-                _summaryWindow.Topmost = true;
+                // 只在"这一次弹出"临时置顶，保证面板一定盖在其它窗口之上（哪怕前台是别的置顶窗口），
+                // 提上来之后立刻恢复普通窗口：
+                // 常驻 Topmost 会让面板永远压着别的程序，用户连把它放到后面都做不到。
+                // 清掉 WS_EX_TOPMOST 不会改变当前 z 序位置，面板仍留在最前面。
                 _settingWindow.Topmost = true;
+                _summaryWindow.Topmost = true;
 
                 // Activate setting first then summary so MessageSummaryWindow
                 // ends up with focus by default when panels are shown.
                 _settingWindow.Activate();
                 _summaryWindow.Activate();
+
+                _settingWindow.Topmost = false;
+                _summaryWindow.Topmost = false;
             });
         }
 
@@ -655,7 +732,11 @@ namespace Notifier
             try
             {
                 _iconNormal ??= LoadEmbeddedIcon("Notifier.Resources.icon_normal.ico");
-                _notifyIcon!.Icon = _iconNormal ?? System.Drawing.SystemIcons.Application;
+                var icon = _iconNormal ?? System.Drawing.SystemIcons.Application;
+                // 换图标会走一次 Shell_NotifyIcon(NIM_MODIFY) 跨进程调用；
+                // 每条通知都无条件重设一次是纯浪费（头像根本没变）。
+                if (!ReferenceEquals(_notifyIcon!.Icon, icon))
+                    _notifyIcon.Icon = icon;
             }
             catch { }
         }
@@ -665,7 +746,9 @@ namespace Notifier
             try
             {
                 _iconAlert ??= LoadEmbeddedIcon("Notifier.Resources.icon_alert.ico");
-                _notifyIcon!.Icon = _iconAlert ?? System.Drawing.SystemIcons.Application;
+                var icon = _iconAlert ?? System.Drawing.SystemIcons.Application;
+                if (!ReferenceEquals(_notifyIcon!.Icon, icon))
+                    _notifyIcon.Icon = icon;
             }
             catch { }
         }

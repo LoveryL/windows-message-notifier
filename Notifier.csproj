@@ -3,11 +3,16 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.22621.0</TargetFramework>
+    <!-- 只保留 Windows x64：不再引入 X11 / macOS / FreeDesktop 后端 -->
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <!-- 本项目只跑 Windows（RuntimeIdentifiers=win-x64），WinForms/注册表/WinRT 都是预期用法。
+         CA1416 会对每一处 Windows-only API 报一次"并非所有平台都支持"（170 条），全是噪音。 -->
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <!--
@@ -88,7 +93,11 @@
 
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="11.3.2" />
-    <PackageReference Include="Avalonia.Desktop" Version="11.3.2" />
+    <!-- Avalonia.Desktop 是 Win32 + X11 + macOS 的聚合包，会把 Avalonia.FreeDesktop /
+         Avalonia.Native / Avalonia.X11 一起带进输出目录。本项目只跑 Windows，
+         直接引用 Avalonia.Win32 + Avalonia.Skia，构建产物和启动时的程序集加载都更干净。 -->
+    <PackageReference Include="Avalonia.Win32" Version="11.3.2" />
+    <PackageReference Include="Avalonia.Skia" Version="11.3.2" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.2" />
     <PackageReference Include="Microsoft.Toolkit.Uwp.Notifications" Version="7.1.3" />
     <PackageReference Include="NAudio" Version="2.3.0" />

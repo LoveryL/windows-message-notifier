@@ -199,12 +199,24 @@ namespace Notifier
             };
         }
 
-        private async void OnFirstLoaded(object? sender, EventArgs e)
+        private void OnFirstLoaded(object? sender, EventArgs e)
         {
+            // 预热阶段：只把窗口表面和控件树建出来，不播动画、不抢焦点。
+            // 真正第一次打开时会走 OnAppShown，从预热好的状态开始动画。
+            if (_warmup)
+            {
+                _allowDeactivate = false;
+                return;
+            }
+
+            // 入场动画统一交给 OnAppShown 播：它会在 Show() 之前就把起始态摆好，
+            // 保证"窗口出现的第一帧就已经在起点"。
+            //
+            // 这里以前也播一遍（Opened 每次 Show 都会触发），于是同一次显示被播两遍：
+            // Opened 先滑一遍 → OnAppShown 又把 Opacity/位移重置回起点再滑一遍，
+            // 观感就是"入场动画播了两次"。
             PositionWindow();
             _allowDeactivate = true;
-            await AnimateShowAsync();
-            ReportFocusState?.Invoke(true);
         }
 
         // ===== 面板进出场动画参数 =====
@@ -254,19 +266,17 @@ namespace Notifier
             }
         }
 
-        // 全程复用同一组变换对象，避免每帧产生垃圾
+        // 全程复用同一组变换对象，避免每帧产生垃圾。
+        // 只保留位移，不再做 0.97 → 1 的缩放：缩放会让整棵控件树（尤其是文字）
+        // 每帧重新栅格化，透明窗口下还会额外做一次带过滤的合成，是滑入卡顿的主要来源之一。
         private readonly TranslateTransform _rootTranslate = new();
-        private readonly ScaleTransform _rootScale = new() { ScaleX = 1, ScaleY = 1 };
 
-        /// <summary>统一在代码里设置变换（位移 + 缩放），以左侧中点为锚点。</summary>
+        /// <summary>统一在代码里设置变换（纯位移），以左侧中点为锚点。</summary>
         private void SetupRootTransform()
         {
             try
             {
-                RootGrid.RenderTransform = new TransformGroup
-                {
-                    Children = { _rootTranslate, _rootScale }
-                };
+                RootGrid.RenderTransform = _rootTranslate;
                 RootGrid.RenderTransformOrigin = new RelativePoint(0, 0.5, RelativeUnit.Relative);
             }
             catch { }
@@ -280,20 +290,15 @@ namespace Notifier
                 {
                     // 位移距离大，用无过冲的 OutCubic，免得冲过头
                     double e = Easing.OutCubic(t);
-                    // 缩放幅度小，可以带一点回弹，做出"贴上去"的手感
-                    double s = Easing.OutBackSoft(t);
 
                     RootGrid.Opacity = Math.Min(1, Easing.OutQuad(t / 0.7));
                     _rootTranslate.X = _slideFromX * (1 - e);
-
-                    double scale = 0.97 + 0.03 * s;
-                    _rootScale.ScaleX = scale;
-                    _rootScale.ScaleY = scale;
-                });
+                }, this);
             }
             catch
             {
                 RootGrid.Opacity = 1;
+                _rootTranslate.X = 0;
                 return Task.CompletedTask;
             }
         }
@@ -310,7 +315,7 @@ namespace Notifier
                     double e = Easing.InCubic(t);
                     RootGrid.Opacity = fromOpacity * (1 - Easing.InQuad(t));
                     _rootTranslate.X = fromX + (_slideFromX - fromX) * e;
-                });
+                }, this);
             }
             catch
             {
@@ -355,17 +360,29 @@ namespace Notifier
         private void OnStoreChanged() => RefreshMessages();
 
         private volatile bool _refreshPending;
-        private bool _visible = true;
+        // 初始必须是"未显示"：OnAppShown 靠 wasHidden 判断要不要播入场动画，
+        // 初值为 true 会让第一次打开被判定成"已经在显示"，直接跳过整段动画。
+        private bool _visible;
         private bool _dirty = true;
+
+        // 启动后的空闲预热：提前解析 XAML、建好控件树和窗口表面。
+        // 预热期间的 Show/Hide 不播动画、不参与焦点判定。
+        private bool _warmup;
+        private bool _warmedUp;
 
         /// <summary>面板被 App 收起时调用（隐藏而非销毁）。</summary>
         public void OnAppHidden() => _visible = false;
 
         /// <summary>面板重新显示时调用：重新订阅变更源，必要时补一次刷新。</summary>
-        public void OnAppShown()
+        /// <param name="animationDelayMs">
+        /// 延迟多少毫秒再开始滑入。控制中心与汇总面板同时出现时，
+        /// 让第二个面板晚 50~60ms 起步，避免两个透明窗口在同一帧里一起重绘。
+        /// </param>
+        public void OnAppShown(int animationDelayMs = 0)
         {
             bool wasHidden = !_visible;
             _visible = true;
+            _allowDeactivate = true;
 
             // 收起期间已解绑，这里成对补回（-= 先兜一遍，防止重复订阅）
             App.OnNewToastDetected -= OnNewToast;
@@ -373,18 +390,116 @@ namespace Notifier
             ToastMessageStore.Changed -= OnStoreChanged;
             ToastMessageStore.Changed += OnStoreChanged;
 
-            // 复用实例后不会再触发 Opened，入场动画要在这里补上，否则第二次打开是"直接出现"
+            // 复用实例后不会再触发"第一次"显示，入场动画在这里统一负责
             if (wasHidden)
             {
+                // 顺序很重要：先摆起始态 → 再 Show → 再刷新内容 → 最后启动动画。
+                // 反过来的话（App 先 Show 再调这里），窗口会先以"上一次的终态"露一帧，
+                // 然后跳回起点重播一次 —— 看起来就是入场动画播了两遍。
+                RootGrid.Opacity = 0;
+                _rootTranslate.X = _slideFromX;
+
+                if (!IsVisible) Show();
+                // Show 之后再定位：启动预热也可能 Show 一次并把窗口摆到屏幕外
                 try { PositionWindow(); } catch { }
-                _ = AnimateShowAsync();
+
+                _dirty = false;
+                RefreshMessagesNow();
+                _ = PlayShowAsync(animationDelayMs);
+            }
+            else if (_dirty)
+            {
+                // 收起期间订阅是断开的，缓存可能已经变了
+                _dirty = false;
+                RefreshMessagesNow();
+            }
+        }
+
+        /// <summary>同步刷新一次列表（仅在 UI 线程、窗口即将显示时使用）。</summary>
+        private void RefreshMessagesNow()
+        {
+            if (!_visible)
+            {
+                _dirty = true;
+                return;
             }
 
-            // 收起期间订阅是断开的，缓存可能已经变了：脏了或从隐藏恢复都要刷一次
-            if (wasHidden || _dirty)
+            _refreshPending = false;
+            _dirty = false;
+            CloseOpenCard(null);
+            RefreshMessageList(ToastMessageStore.GetAll());
+        }
+
+        private async Task PlayShowAsync(int delayMs)
+        {
+            if (delayMs > 0)
+                await Task.Delay(delayMs);
+
+            if (_isClosing || !_visible) return;
+
+            // 等窗口完成第一次排版/合成，动画从下一帧开始，避免起步帧被布局挤掉
+            await UiTween.WaitForNextFrameAsync(this);
+
+            if (_isClosing || !_visible) return;
+            await AnimateShowAsync();
+
+            if (_isClosing || !_visible) return;
+            // 动画跑完再上报焦点：首帧就上报会让 App 那边的焦点抖动提前判定，
+            // 有可能在滑入过程中把面板收起来。
+            ReportFocusState?.Invoke(true);
+        }
+
+        /// <summary>
+        /// 启动空闲时预热窗口：把 XAML 解析、控件树构建、HWND/合成表面创建
+        /// 从"点击托盘"这个关键路径上挪走。窗口在屏幕外以透明状态 Show 一帧后 Hide，
+        /// 用户看不到任何闪烁。
+        /// </summary>
+        internal async void WarmUp()
+        {
+            if (_warmedUp || _isClosing || IsVisible) return;
+            _warmedUp = true;
+            _warmup = true;
+
+            try
             {
-                _dirty = false;
-                RefreshMessages();
+                Opacity = 0;
+                Position = new PixelPoint(-32000, -32000);
+                Show();
+            }
+            catch
+            {
+                _warmup = false;
+                return;
+            }
+
+            // 留出两帧让合成器建好表面，再隐藏（Background 优先级可能长期不执行）
+            try { await Task.Delay(80); } catch { }
+            try
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    try
+                    {
+                        // 预热期间用户已经点开了面板：交给 OnAppShown 的动画接管，不要再隐藏
+                        if (_allowDeactivate) return;
+                        Hide();
+                        OnAppHidden();
+                    }
+                    finally
+                    {
+                        _warmup = false;
+                        try
+                        {
+                            var target = App.setting?.opacity ?? 1;
+                            Opacity = double.IsNaN(target) ? 1 : target;
+                        }
+                        catch { Opacity = 1; }
+                    }
+                });
+            }
+            catch
+            {
+                _warmup = false;
             }
         }
 

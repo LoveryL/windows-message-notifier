@@ -10,7 +10,7 @@
         CanResize="False"
         ShowInTaskbar="False"
         WindowStartupLocation="Manual"
-        Topmost="True"
+        Topmost="False"
         SystemDecorations="None">
 
     <Window.Resources>
