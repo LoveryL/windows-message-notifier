@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading.Tasks;
+using Avalonia.Controls;
 using Avalonia.Threading;
 
 namespace Notifier
@@ -95,11 +96,57 @@ namespace Notifier
         public static bool IsAnimating => _running.Count > 0;
 
         /// <summary>
+        /// 等待窗口完成"显示后的第一次排版 + 合成"。
+        ///
+        /// 直接 Show() 之后立刻改 Opacity 开始动画，第一帧往往还要同时做：
+        /// 建窗口表面、测量/排布整棵控件树、生成阴影纹理。动画的起步帧被这些
+        /// 一次性工作挤掉，看起来就是"刚滑出来时顿一下"。
+        /// 用 TopLevel.RequestAnimationFrame 把动画起点挪到下一帧：
+        /// 此时布局已经完成，第一帧只负责把静止画面画出来，动画从第二帧开始，
+        /// 帧间隔稳定，观感明显更顺。
+        /// </summary>
+        public static async Task WaitForNextFrameAsync(TopLevel? topLevel, int timeoutMs = 120)
+        {
+            if (topLevel == null || !topLevel.IsVisible) return;
+
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            try
+            {
+                // 刚 Show 出来的窗口可能还没有任何"脏区域"，渲染循环不会主动跑，
+                // rAF 也就永远不会回调。主动弄脏一次，保证下一帧一定会来。
+                topLevel.InvalidateVisual();
+                topLevel.RequestAnimationFrame(_ => tcs.TrySetResult());
+            }
+            catch
+            {
+                // 平台实现不支持/窗口正在销毁：不要让调用方永远等下去
+                return;
+            }
+
+            if (tcs.Task.IsCompleted) return;
+
+            // 兜底：某些情况下（窗口刚好被隐藏）回调不会触发。
+            // 用 WhenAny 而不是 ContinueWith + Dispatcher.Post：少一次跨线程投递，
+            // 正常情况下这一帧 16ms 就回来了，超时分支根本不会走到。
+            await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(true);
+        }
+
+        /// <summary>
         /// 在 UI 线程上执行一段补间。
         /// </summary>
         /// <param name="durationMs">动画总时长（毫秒），精确可控</param>
         /// <param name="apply">每帧回调，入参是线性进度 [0,1]，由调用方自行选用缓动函数</param>
-        public static Task RunAsync(int durationMs, Action<double> apply)
+        /// <param name="frameSource">
+        /// 可选的窗口。传入后动画由该窗口的合成器帧回调（RequestAnimationFrame）驱动，
+        /// 与显示器刷新对齐；不传则走全局 DispatcherTimer。
+        ///
+        /// 为什么窗口动画必须走帧回调：透明窗口在动画期间每帧都会弄脏画面，
+        /// Avalonia 的渲染任务一直占用 Render 优先级，Normal 优先级的 DispatcherTimer
+        /// 会被长期饿死 —— 实测 260ms 的淡入过了一秒还没走完，最后触发超时兜底直接跳到终态，
+        /// 看起来就是"卡一下然后突然出现"。
+        /// </param>
+        public static Task RunAsync(int durationMs, Action<double> apply, TopLevel? frameSource = null)
         {
             if (apply == null) throw new ArgumentNullException(nameof(apply));
 
@@ -117,7 +164,7 @@ namespace Notifier
                 {
                     try
                     {
-                        await RunAsync(durationMs, apply);
+                        await RunAsync(durationMs, apply, frameSource);
                         bridge.TrySetResult();
                     }
                     catch (Exception ex)
@@ -133,16 +180,36 @@ namespace Notifier
             // 先应用起始状态，避免第一帧出现"跳变"
             tween.Apply(0.0);
 
+            // 全局定时器始终兜底：即使窗口的帧回调因为窗口隐藏/平台差异不触发，
+            // 这个补间也会被定时器推进并收敛，不会把控件留在半透明状态。
             _running.Add(tween);
             EnsureTimer();
+
+            if (frameSource != null && frameSource.IsVisible)
+                tween.StartFrameLoop(frameSource);
+
             return tween.Completion;
         }
 
         private static void EnsureTimer()
         {
+            double frameMs = CurrentFrameMs();
+
             if (_timer != null)
             {
-                if (!_timer.IsEnabled) _timer.Start();
+                // 运行时改了帧率设置也要生效：DispatcherTimer.Interval 可以在运行中替换，
+                // 但不会打断已经在跑的计时，所以替换后按需重启一次。
+                if (Math.Abs(_timer.Interval.TotalMilliseconds - frameMs) > 0.5)
+                {
+                    bool wasEnabled = _timer.IsEnabled;
+                    _timer.Stop();
+                    _timer.Interval = TimeSpan.FromMilliseconds(frameMs);
+                    if (wasEnabled) _timer.Start();
+                }
+                else if (!_timer.IsEnabled)
+                {
+                    _timer.Start();
+                }
                 return;
             }
 
@@ -150,7 +217,7 @@ namespace Notifier
             // 会让动画永远停在起始值（表现为"窗口显示了但看不见"）。
             _timer = new DispatcherTimer
             {
-                Interval = TimeSpan.FromMilliseconds(CurrentFrameMs())
+                Interval = TimeSpan.FromMilliseconds(frameMs)
             };
             _timer.Tick += OnFrame;
             _timer.Start();
@@ -183,6 +250,9 @@ namespace Notifier
             private readonly double _startMs;
             private readonly TaskCompletionSource _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+            private TopLevel? _frameTop;
+            private Action<TimeSpan>? _frameCallback;
+
             public Tween(int durationMs, Action<double> apply, double startMs)
             {
                 _durationMs = durationMs;
@@ -194,6 +264,63 @@ namespace Notifier
 
             public Task Completion => _tcs.Task;
 
+            /// <summary>
+            /// 跟随窗口的合成器帧回调推进动画。每帧改一次 Opacity/Translate，
+            /// 本身会让窗口保持"脏"，因此下一帧回调会持续被调度。
+            /// </summary>
+            public void StartFrameLoop(TopLevel top)
+            {
+                _frameTop = top;
+                _frameCallback = OnAnimationFrame;
+
+                try
+                {
+                    top.InvalidateVisual();
+                    top.RequestAnimationFrame(_frameCallback);
+                }
+                catch
+                {
+                    // 帧回调不可用也没关系：全局定时器已经在 RunAsync 里兜底
+                    return;
+                }
+
+                // 兜底：窗口被最小化/隐藏时帧回调可能不再触发，
+                // 超过时长 + 800ms 直接收敛到终态，避免控件停在半透明状态。
+                _ = Task.Delay(_durationMs + 800).ContinueWith(_ =>
+                    Dispatcher.UIThread.Post(ForceComplete),
+                    TaskScheduler.Default);
+            }
+
+            private void OnAnimationFrame(TimeSpan _)
+            {
+                if (IsFinished) return;
+
+                Step(_clock.Elapsed.TotalMilliseconds);
+                if (IsFinished) return;
+
+                var top = _frameTop;
+                if (top != null && top.IsVisible)
+                {
+                    try
+                    {
+                        top.RequestAnimationFrame(_frameCallback!);
+                    }
+                    catch
+                    {
+                        // 忽略：全局定时器会继续推进
+                    }
+                }
+            }
+
+            public void ForceComplete()
+            {
+                if (IsFinished) return;
+
+                Apply(1.0);
+                IsFinished = true;
+                _tcs.TrySetResult();
+            }
+
             public void Step(double nowMs)
             {
                 if (IsFinished) return;
@@ -204,18 +331,14 @@ namespace Notifier
                 // 与其让控件停在半透明/半位移的中间态，不如直接收敛到终态。
                 if (elapsed >= _durationMs + StallGuardMs)
                 {
-                    Apply(1.0);
-                    IsFinished = true;
-                    _tcs.TrySetResult();
+                    ForceComplete();
                     return;
                 }
 
                 double t = elapsed / _durationMs;
                 if (t >= 1.0)
                 {
-                    Apply(1.0);
-                    IsFinished = true;
-                    _tcs.TrySetResult();
+                    ForceComplete();
                     return;
                 }
 

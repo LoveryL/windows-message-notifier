@@ -22,6 +22,9 @@ namespace Notifier
         private bool _isDisplaying = false;
         private bool _isClosed = false;
         private bool _isClosingAnimation = false;
+        // 启动空闲预热：提前创建窗口表面，避免第一条通知弹出时才建 HWND/合成表面
+        private bool _warmup;
+        private bool _warmedUp;
         private DateTime _displayDeadline;
         private TimeSpan? _pausedRemaining;
         private DispatcherTimer _ctrlPollTimer;
@@ -36,15 +39,6 @@ namespace Notifier
         #region Win32 interop & transparency
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TRANSPARENT = 0x00000020;
-
-        private const int SW_SHOWNOACTIVATE = 4;
-        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
-        private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
-        private const uint SWP_NOACTIVATE = 0x0010;
-        private const uint SWP_NOSIZE = 0x0001;
-        private const uint SWP_NOMOVE = 0x0002;
-        private const int WS_EX_LAYERED = 0x00080000;
-        private const uint SWP_FRAMECHANGED = 0x0800;
 
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
@@ -66,7 +60,6 @@ namespace Notifier
 
         [DllImport("user32.dll")]
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr", SetLastError = true)]
         private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
@@ -82,12 +75,8 @@ namespace Notifier
             }
         }
 
-        [DllImport("user32.dll")]
-        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter,
-            int X, int Y, int cx, int cy, uint uFlags);
+        // ShowWindow / SetWindowPos 已移除：显示与置顶改由 Avalonia 的 Show()/Topmost 负责，
+        // 手工改 hwnd 样式会绕开 Avalonia 的状态管理，造成"属性与实现不一致"。
 
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
@@ -306,29 +295,25 @@ namespace Notifier
         }
 
         /// <summary>
-        /// 显示窗口（不抢焦点、置顶）。
+        /// 显示弹窗：不抢焦点、置顶。
         ///
-        /// 必须先走 Avalonia 的 Show()，再动 Win32：
-        /// 只对 hwnd 调 ShowWindow 能把 Win32 窗口显示出来，但 Avalonia 这一侧的
-        /// 窗口状态/合成器表面并没有初始化 —— 表现就是"窗口句柄存在、进程正常、
-        /// 日志无异常，但屏幕上就是没有东西"。
-        /// 旧实现只在拿不到 hwnd 时才 Show()，等于把初始化交给了运气。
-        /// Show() 本身是幂等的（已显示时无操作），每次都调没有副作用。
-        /// 窗口在 XAML 里设了 ShowActivated="False"，所以 Show() 不会抢焦点。
+        /// 只用 Avalonia 自己的 API（Topmost 属性 + Show()），不再手工改 hwnd 样式：
+        /// 1) XAML 里已经设了 Topmost="True"、ShowActivated="False"，Win32 侧该有的样式
+        ///    在窗口创建时就已就位，再补一次 SetWindowPos(HWND_TOPMOST) 只是强制重绘一次；
+        /// 2) 手工改 hwnd 样式而不同步 Avalonia 的 Topmost 属性，会出现"属性说置顶、
+        ///    实际不置顶"的状态不一致 —— 隐藏时 RevokeTopmost() 已经去掉了置顶，
+        ///    下次 Show() 又不会自动补回来。
+        ///
+        /// 注意：Show() 是幂等的（已显示时无操作），窗口在 XAML 里设了
+        /// ShowActivated="False"，所以 Show() 不会抢焦点。
         /// </summary>
         private void ShowNoActivateTopmost()
         {
             try
             {
-                // 1) 先让 Avalonia 完成窗口初始化 / 首次呈现
+                // 属性与实现保持一致：先置属性，再显示
+                if (!Topmost) Topmost = true;
                 if (!IsVisible) Show();
-
-                // 2) 再用 Win32 保证"显示且不激活、且置顶"
-                var hwnd = GetWindowHandle();
-                if (hwnd == IntPtr.Zero) return;
-
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             catch (Exception ex)
             {
@@ -337,48 +322,52 @@ namespace Notifier
             }
         }
 
+        /// <summary>隐藏后取消置顶：弹窗不在屏幕上时不该继续占着置顶层。</summary>
         private void RevokeTopmost()
+        {
+            try
+            {
+                if (Topmost) Topmost = false;
+            }
+            catch { }
+        }
+
+        // 鼠标穿透只在"弹窗显示且用户没按 Ctrl"时需要。
+        //
+        // 这里只切 WS_EX_TRANSPARENT，**不再加 WS_EX_LAYERED**：
+        // 窗口本身已经由 Avalonia 的透明合成（TransparencyLevelHint=Transparent）负责逐像素透明，
+        // 运行期再给一个已显示的窗口补 WS_EX_LAYERED + SWP_FRAMECHANGED，等于让 DWM 重新
+        // 按分层窗口合成一次 —— 表现就是"弹出瞬间闪一下不属于设置配色的底色"。
+        // 命中测试穿透只依赖 WS_EX_TRANSPARENT，去掉 LAYERED 不影响功能。
+        private void DisableMouseTransparency()
         {
             try
             {
                 var hwnd = GetWindowHandle();
                 if (hwnd == IntPtr.Zero) return;
-                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                var exPtr = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+                long ex = exPtr.ToInt64();
+                if ((ex & WS_EX_TRANSPARENT) == 0) return;
+                ex &= ~WS_EX_TRANSPARENT;
+                SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
             }
             catch { }
         }
 
-        private void DisableMouseTransparency()
-{
-    try
-    {
-        var hwnd = GetWindowHandle();
-        if (hwnd == IntPtr.Zero) return;
-        var exPtr = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
-        long ex = exPtr.ToInt64();
-        ex &= ~WS_EX_TRANSPARENT;
-        SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    }
-    catch { }
-}
-
-private void EnableMouseTransparency()
-{
-    try
-    {
-        var hwnd = GetWindowHandle();
-        if (hwnd == IntPtr.Zero) return;
-        var exPtr = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
-        long ex = exPtr.ToInt64();
-        ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
-        SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    }
-    catch { }
-}
+        private void EnableMouseTransparency()
+        {
+            try
+            {
+                var hwnd = GetWindowHandle();
+                if (hwnd == IntPtr.Zero) return;
+                var exPtr = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+                long ex = exPtr.ToInt64();
+                if ((ex & WS_EX_TRANSPARENT) != 0) return;
+                ex |= WS_EX_TRANSPARENT;
+                SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
+            }
+            catch { }
+        }
 
         // 时间驱动 + 复用同一个画笔实例：
         // 旧实现是 8 帧 × Task.Delay(15ms)，且每帧 new 一个 SolidColorBrush。
@@ -408,7 +397,7 @@ private void EnableMouseTransparency()
                             (byte)(current.R + (target.R - current.R) * e),
                             (byte)(current.G + (target.G - current.G) * e),
                             (byte)(current.B + (target.B - current.B) * e));
-                    });
+                    }, this);
                 }
                 catch { }
             });
@@ -526,7 +515,11 @@ private void EnableMouseTransparency()
 
             ApplySettings();
 
-            this.Opened += (_, __) => PositionWindow();
+            this.Opened += (_, __) =>
+            {
+                // 预热时窗口放在屏幕外，不要把位置改回工作区
+                if (!_warmup) PositionWindow();
+            };
             this.Closed += OnWindowClosed;
 
             if (App.setting != null)
@@ -546,6 +539,63 @@ private void EnableMouseTransparency()
             this.PointerPressed += OnMouseLeftClick;
         }
 
+        /// <summary>
+        /// 启动空闲时预热弹窗：提前完成 XAML 解析、控件树构建和窗口表面创建。
+        /// 窗口以全透明状态在屏幕外 Show 一帧后 Hide，用户不可见。
+        /// 这样第一条通知到达时，动画不会再被"建窗口"的一次性开销拖慢。
+        /// </summary>
+        internal async void WarmUp()
+        {
+            if (_warmedUp || _isClosed || _isDisplaying || IsVisible) return;
+            _warmedUp = true;
+            _warmup = true;
+
+            double savedOpacity = Opacity;
+            try
+            {
+                Opacity = 0;
+                Position = new PixelPoint(-32000, -32000);
+                Show();
+            }
+            catch
+            {
+                _warmup = false;
+                try { Opacity = savedOpacity; } catch { }
+                return;
+            }
+
+            // 给合成器一两个帧把表面真正创建出来，再隐藏。
+            // 用 InvokeAsync（Normal 优先级）而不是 Background：后者在混合消息循环里可能不执行。
+            try { await Task.Delay(80); } catch { }
+            try
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    bool hid = false;
+                    try
+                    {
+                        // 预热期间如果正好来了通知，窗口已经被 StartDisplaying 接管，
+                        // 这时不能再 Hide，否则会把正在展示的弹窗藏掉。
+                        if (_isDisplaying) return;
+                        Hide();
+                        hid = true;
+                    }
+                    finally
+                    {
+                        _warmup = false;
+                        try { Opacity = savedOpacity; } catch { }
+                        // 只有真正隐藏了才复位到"未展示"状态，避免打断正在进行的淡入
+                        if (hid) RootGrid.Opacity = 0;
+                    }
+                });
+            }
+            catch
+            {
+                _warmup = false;
+                try { Opacity = savedOpacity; } catch { }
+            }
+        }
+
         #region 设置驱动的外观 / 动画参数
 
         // 这些值在展示期间被高频读取（每帧、每次轮询），因此缓存成字段，
@@ -558,6 +608,12 @@ private void EnableMouseTransparency()
         private int _borderAnimMs = 200;
         private bool _animEnabled = true;
         private int _pollIntervalMs = 150;
+
+        /// <summary>设置里的整体不透明度。首帧期间窗口级 Opacity 会被临时压到 0。</summary>
+        private double _windowOpacity = 1;
+
+        /// <summary>首帧保护期内不要把 Opacity 提前恢复，否则又会闪一下。</summary>
+        private bool _holdingFirstFrame;
 
         private Avalonia.Media.Color _ctrlHoldColor = Avalonia.Media.Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
         private Avalonia.Media.Color _ctrlReleaseColor = Avalonia.Media.Color.FromArgb(0xAC, 0xFF, 0xFF, 0xFF);
@@ -606,8 +662,9 @@ private void EnableMouseTransparency()
 
             try
             {
-                if (!double.IsNaN(s.opacity))
-                    Opacity = s.opacity;
+                _windowOpacity = double.IsNaN(s.opacity) ? 1 : Math.Clamp(s.opacity, 0.05, 1);
+                // 首帧保护期内先不要恢复，等 StartDisplaying 把第一帧画完再统一恢复
+                if (!_holdingFirstFrame) Opacity = _windowOpacity;
             }
             catch { }
 
@@ -706,31 +763,16 @@ private void EnableMouseTransparency()
         // 只保留一个画笔对象，避免每帧产生垃圾。
         private SolidColorBrush? _borderAnimBrush;
 
-        /// <summary>
-        /// 动画期间改用小半径阴影。
-        /// 透明窗口的 BoxShadow 模糊每帧都要重新合成，24 的模糊半径在滑入/滑出的十几帧里
-        /// 是纯 GPU 浪费（视觉上几乎看不出差别），静止时再换回完整阴影。
-        /// </summary>
-        private void SetPopupShadow(bool cheap)
-        {
-            try
-            {
-                var s = App.setting;
-                var outer = this.FindControl<Border>("OuterBorder");
-                if (s == null || outer == null) return;
-
-                outer.BoxShadow = ThemeManager.BuildPopupShadow(s.PopupShadowHex, cheap ? 6 : 24, 0);
-            }
-            catch { }
-        }
+        // 说明：以前每次进出场都会把 BoxShadow 从 24 换成 6 再换回去，本意是减少
+        // 动画期间的模糊开销。但一次弹出要额外触发 4 次全窗口阴影纹理重建，
+        // 反而在动画首尾各制造一次明显顿挫，阴影大小还会"跳"一下。
+        // 现在阴影只在 ApplySettings 里设置一次，动画期间保持稳定。
 
         private async Task FadeOutAsync()
         {
             if (_isClosingAnimation) return;
             _isClosingAnimation = true;
 
-            bool cheap = _exitDurationMs > 0;
-            if (cheap) SetPopupShadow(true);
             try
             {
                 double fromOpacity = RootGrid.Opacity;
@@ -739,20 +781,17 @@ private void EnableMouseTransparency()
                 {
                     // 纯淡出：ease-in，起步慢、收尾快，视觉上"被收走"
                     RootGrid.Opacity = fromOpacity * (1 - Easing.InQuad(t));
-                });
+                }, this);
             }
             catch { }
             finally
             {
                 _isClosingAnimation = false;
-                if (cheap) SetPopupShadow(false);
             }
         }
 
         private async Task FadeInAsync()
         {
-            bool cheap = _enterDurationMs > 0;
-            if (cheap) SetPopupShadow(true);
             try
             {
                 // 入场动画失败也不能影响消息展示，错误在这里收敛
@@ -761,15 +800,11 @@ private void EnableMouseTransparency()
                     // 纯淡入：透明度走略快于线性的曲线，前段就基本清晰
                     double o = Easing.OutQuad(t / 0.65);
                     RootGrid.Opacity = o > 1 ? 1 : o;
-                });
+                }, this);
             }
             catch
             {
                 RootGrid.Opacity = 1;
-            }
-            finally
-            {
-                if (cheap) SetPopupShadow(false);
             }
         }
 
@@ -873,28 +908,45 @@ private void EnableMouseTransparency()
                 {
                     PositionWindow();
                     ShowCurrentQueueHeadImmediate();
-                    // 先把透明度归零再显示窗口，否则第一帧会闪一下最终状态
+                    // 首帧必须"完全不可见"。
+                    //
+                    // RootGrid.Opacity 只作用于窗口内的内容，窗口自己的合成表面在 Avalonia
+                    // 提交第一帧之前仍可能被 DWM 先呈现一次 —— 那一帧既没有内容也没有正确底色，
+                    // 观感就是"弹出瞬间闪一下与设置不符的颜色"。
+                    // 把窗口级 Opacity 一起归零，DWM 就没有任何东西可画，等第一帧画好再恢复。
                     RootGrid.Opacity = 0;
+                    Opacity = 0;
+                    _holdingFirstFrame = true;
                 });
 
                 ShowNoActivateTopmost();
-                EnableMouseTransparency();
+                // Show 之后再定位一次：启动预热可能在"设置好位置"和"真正 Show"之间
+                // 把窗口挪到屏幕外（它也会 Show 一次）。此时窗口还不透明，挪动看不出来。
+                PositionWindow();
+
+                // 鼠标穿透是可选项（Notifier.Adv.MouseTransparent），以前无论设置如何都强制打开
+                try
+                {
+                    if (App.setting?.MouseTransparent != false) EnableMouseTransparency();
+                    else DisableMouseTransparency();
+                }
+                catch { }
+
                 this.Focusable = false;
                 try { if (this.WindowState == WindowState.Minimized) this.WindowState = WindowState.Normal; } catch { }
                 try { if (_ctrlPollTimer != null && !_ctrlPollTimer.IsEnabled) _ctrlPollTimer.Start(); } catch { }
 
-                // 窗口已经显示出来了：无论入场动画成败，内容都必须可见。
-                // 这里给动画加一道超时（时长 + 800ms），超时就直接落到终态，
-                // 杜绝"动画没跑完 → Opacity 停在 0 → 窗口存在但看不见"。
-                var fadeIn = FadeInAsync();
-                var guard = Task.Delay(_enterDurationMs + 800);
-                if (await Task.WhenAny(fadeIn, guard) == guard)
-                {
-                    Logger.Warn($"入场动画超时（{_enterDurationMs}ms），强制落到终态以保证弹窗可见");
-                    ForceVisibleState();
-                }
+                // 等这一帧把新内容排版、合成完，再从下一帧开始淡入。
+                // 否则第一帧既要布局新消息又要跑动画，会明显顿一下。
+                // 超时给得短：这只是"等一帧"，等不到就按最坏情况处理，不能拖慢弹出。
+                await UiTween.WaitForNextFrameAsync(this, 60);
 
-                // 双保险：动画结束后若仍不可见，直接拉到终态
+                // 第一帧已经画好，恢复窗口不透明度（设置里的整体不透明度），再开始淡入
+                _holdingFirstFrame = false;
+                Opacity = _windowOpacity;
+                await FadeInAsync();
+
+                // 兜底：动画自身有停滞收敛机制（UiTween.StallGuard），这里只做最后一道检查
                 if (RootGrid.Opacity < 0.99) ForceVisibleState();
             }
             catch (Exception ex)
@@ -915,6 +967,10 @@ private void EnableMouseTransparency()
         {
             try
             {
+                // 首帧保护必须在这里解开：万一上面的等待/动画抛异常，
+                // 窗口级 Opacity 会停在 0，窗口"存在但看不见"。
+                _holdingFirstFrame = false;
+                Opacity = _windowOpacity;
                 RootGrid.Opacity = 1;
                 if (!IsVisible) Show();
             }

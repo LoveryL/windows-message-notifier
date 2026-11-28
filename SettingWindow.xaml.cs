@@ -28,7 +28,12 @@ namespace Notifier
         public bool IsReallyClosed => _reallyClosed;
 
         /// <summary>面板是否处于显示状态。隐藏时不再刷新 UI、不再轮询系统音量。</summary>
-        private bool _visible = true;
+        // 初值必须是"未显示"：OnAppShown 用 wasHidden 判断是否需要播入场动画。
+        private bool _visible;
+
+        // 启动后的空闲预热状态：预热期间 Show/Hide 不播动画、不参与焦点判定
+        private bool _warmup;
+        private bool _warmedUp;
 
         // 复用进程内共享实例：避免每次打开面板都重建 NAudio 音频端点（枚举设备 + COM 初始化）
         private SystemSettingsManager _settings => SystemSettingsManager.Shared;
@@ -189,11 +194,13 @@ namespace Notifier
             }
         }
 
-        private async void OnFirstLoaded(object? sender, EventArgs e)
+        private bool _interactionWired;
+
+        /// <summary>事件订阅与 SMTC 初始化只做一次；首次显示或预热阶段都可以调用。</summary>
+        private void WireInteractionOnce()
         {
-            PositionWindow();
-            _allowDeactivate = true;
-            await AnimateShowAsync();
+            if (_interactionWired) return;
+            _interactionWired = true;
 
             VolumeSlider.ValueChanged += (_, _) => ScheduleVolumeApply();
             BrightnessSlider.ValueChanged += (_, _) => ScheduleBrightnessApply();
@@ -202,6 +209,23 @@ namespace Notifier
             BtnPrevious.Click += OnPreviousClicked;
             BtnPlayPause.Click += OnPlayPauseClicked;
             BtnNext.Click += OnNextClicked;
+        }
+
+        private void OnFirstLoaded(object? sender, EventArgs e)
+        {
+            // 预热阶段：只把事件和 SMTC 接好，不播动画、不抢焦点
+            if (_warmup)
+            {
+                _allowDeactivate = false;
+                WireInteractionOnce();
+                return;
+            }
+
+            // 入场动画统一由 OnAppShown 负责（它会在 Show() 之前摆好起始态）。
+            // 这里以前也播一遍，导致 Opened 和 OnAppShown 各滑一次 —— 看起来像播了两遍。
+            PositionWindow();
+            _allowDeactivate = true;
+            WireInteractionOnce();
         }
 
         private void ScheduleVolumeApply()
@@ -287,21 +311,103 @@ namespace Notifier
         }
 
         /// <summary>面板重新显示：恢复刷新、打开系统音量轮询。</summary>
-        public void OnAppShown()
+        /// <param name="animationDelayMs">延迟多少毫秒再开始滑入（用于两个面板错峰）。</param>
+        public void OnAppShown(int animationDelayMs = 0)
         {
             bool wasHidden = !_visible;
             _visible = true;
+            _allowDeactivate = true;
 
             try { SystemSettingsManager.Shared.SetVolumeMonitoring(true); } catch { }
 
-            // 复用实例后不会再触发 Opened，入场动画在这里补播
+            // 复用实例后不会再触发"第一次"显示，入场动画在这里统一负责
             if (wasHidden)
             {
+                // 顺序：先摆起始状态 → 再 Show → 再读数据 → 最后启动动画。
+                // App 以前先 Show 再调这里，窗口会先以"上一次的终态"露一帧再跳回起点重播，
+                // 看起来就是入场动画播了两遍。
+                RootGrid.Opacity = 0;
+                _rootTranslate.X = _slideFromX;
+
+                if (!IsVisible) Show();
+                // Show 之后再定位：启动预热也可能 Show 一次并把窗口摆到屏幕外
                 try { PositionWindow(); } catch { }
-                _ = AnimateShowAsync();
+
+                // 音量/亮度读取放在动画之前完成；SMTC 的异步刷新则等动画结束，
+                // 避免媒体信息更新和滑入动画抢同一帧。
                 try { LoadCurrentSettings(); } catch { }
-                // 收起期间媒体信息/会话可能已经变了，补一次刷新
-                try { RefreshMediaNow(); } catch { }
+
+                _ = PlayShowAsync(animationDelayMs);
+            }
+        }
+
+        private async Task PlayShowAsync(int delayMs)
+        {
+            if (delayMs > 0)
+                await Task.Delay(delayMs);
+
+            if (_isClosing || !_visible) return;
+
+            await UiTween.WaitForNextFrameAsync(this);
+
+            if (_isClosing || !_visible) return;
+            await AnimateShowAsync();
+
+            if (_isClosing || !_visible) return;
+            // 收起期间媒体信息/会话可能已经变了，动画结束后补一次刷新
+            try { RefreshMediaNow(); } catch { }
+        }
+
+        /// <summary>
+        /// 启动空闲时预热控制中心：提前完成 XAML 解析、控件树构建和窗口表面创建，
+        /// 让第一次点托盘时的滑入动画不再被这些一次性工作拖慢。
+        /// </summary>
+        internal async void WarmUp()
+        {
+            if (_warmedUp || _isClosing || IsVisible) return;
+            _warmedUp = true;
+            _warmup = true;
+
+            try
+            {
+                Opacity = 0;
+                Position = new PixelPoint(-32000, -32000);
+                Show();
+            }
+            catch
+            {
+                _warmup = false;
+                return;
+            }
+
+            // 留出两帧让合成器建好表面，再隐藏（Background 优先级可能长期不执行）
+            try { await Task.Delay(80); } catch { }
+            try
+            {
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    try
+                    {
+                        // 预热期间用户已经点开了面板：交给 OnAppShown 的动画接管，不要再隐藏
+                        if (_allowDeactivate) return;
+                        Hide();
+                        OnAppHidden();
+                    }
+                    finally
+                    {
+                        _warmup = false;
+                        try
+                        {
+                            var target = App.setting?.opacity ?? 1;
+                            Opacity = double.IsNaN(target) ? 1 : target;
+                        }
+                        catch { Opacity = 1; }
+                    }
+                });
+            }
+            catch
+            {
+                _warmup = false;
             }
         }
 
@@ -345,17 +451,15 @@ namespace Notifier
         private int _showDurationMs = 240;
         private int _hideDurationMs = 200;
 
+        // 只保留位移，去掉 0.97 → 1 的缩放：
+        // 缩放会让文字/图标每帧重新栅格化，是透明窗口滑入卡顿的主要来源。
         private readonly TranslateTransform _rootTranslate = new();
-        private readonly ScaleTransform _rootScale = new() { ScaleX = 1, ScaleY = 1 };
 
         private void SetupRootTransform()
         {
             try
             {
-                RootGrid.RenderTransform = new TransformGroup
-                {
-                    Children = { _rootTranslate, _rootScale }
-                };
+                RootGrid.RenderTransform = _rootTranslate;
                 RootGrid.RenderTransformOrigin = new RelativePoint(0, 0.5, RelativeUnit.Relative);
             }
             catch { }
@@ -368,19 +472,15 @@ namespace Notifier
                 return UiTween.RunAsync(_showDurationMs, t =>
                 {
                     double e = Easing.OutCubic(t);
-                    double s = Easing.OutBackSoft(t);
 
                     RootGrid.Opacity = Math.Min(1, Easing.OutQuad(t / 0.7));
                     _rootTranslate.X = _slideFromX * (1 - e);
-
-                    double scale = 0.97 + 0.03 * s;
-                    _rootScale.ScaleX = scale;
-                    _rootScale.ScaleY = scale;
-                });
+                }, this);
             }
             catch
             {
                 RootGrid.Opacity = 1;
+                _rootTranslate.X = 0;
                 return Task.CompletedTask;
             }
         }
@@ -397,7 +497,7 @@ namespace Notifier
                     double e = Easing.InCubic(t);
                     RootGrid.Opacity = fromOpacity * (1 - Easing.InQuad(t));
                     _rootTranslate.X = fromX + (_slideFromX - fromX) * e;
-                });
+                }, this);
             }
             catch
             {

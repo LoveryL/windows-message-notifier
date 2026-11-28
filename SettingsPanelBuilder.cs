@@ -142,7 +142,10 @@ internal static class SettingsPanelBuilder
             {
                 Header = Settings_Manager.GroupLabel(group),
                 Content = body,
-                IsExpanded = ExpandedState.TryGetValue(group, out var ex) && ex
+                IsExpanded = ExpandedState.TryGetValue(group, out var ex) && ex,
+                // 默认模板按内容宽度排列，长标签/滑块会被压短；显式撑满整行
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch
             };
 
             if (expander.IsExpanded) EnsureBody();
@@ -188,20 +191,36 @@ internal static class SettingsPanelBuilder
 
     private static Control BuildNumberRow(Settings_Manager.SettingMeta item, Settings_Manager s)
     {
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
+        // 两行布局：第一行"标签 + 当前值"，第二行滑块横跨整行。
+        // 旧布局把标签(132px)和数值(38px)都挤在同一行，滑块只剩下中间一小段，
+        // 数值范围大的项（比如毫秒、字号）很难精确拖动。
+        var grid = new Grid { Margin = new Thickness(0, 2, 0, 8) };
+        grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
+        grid.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
         grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
-        grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(38)));
+        grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
 
         var label = new TextBlock
         {
             Text = item.Label,
             FontSize = 11,
-            Width = 132,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
+        Grid.SetRow(label, 0);
         Grid.SetColumn(label, 0);
+
+        var valueText = new TextBlock
+        {
+            FontSize = 10,
+            MinWidth = 40,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            TextAlignment = Avalonia.Media.TextAlignment.Right,
+            Text = FormatValue(ReadDouble(s, item.Key), item)
+        };
+        Grid.SetRow(valueText, 0);
+        Grid.SetColumn(valueText, 1);
 
         var slider = new Slider
         {
@@ -211,18 +230,12 @@ internal static class SettingsPanelBuilder
             IsSnapToTickEnabled = true,
             Value = ReadDouble(s, item.Key),
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(6, 0, 6, 0)
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 4, 0, 0)
         };
-        Grid.SetColumn(slider, 1);
-
-        var valueText = new TextBlock
-        {
-            FontSize = 10,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Text = FormatValue(ReadDouble(s, item.Key), item)
-        };
-        Grid.SetColumn(valueText, 2);
+        Grid.SetRow(slider, 1);
+        Grid.SetColumn(slider, 0);
+        Grid.SetColumnSpan(slider, 2);
 
         slider.ValueChanged += (_, _) =>
         {
@@ -239,8 +252,8 @@ internal static class SettingsPanelBuilder
         };
 
         grid.Children.Add(label);
-        grid.Children.Add(slider);
         grid.Children.Add(valueText);
+        grid.Children.Add(slider);
         return grid;
     }
 
